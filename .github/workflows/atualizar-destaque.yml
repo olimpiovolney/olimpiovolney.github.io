@@ -1,0 +1,85 @@
+name: Atualizar texto mais recente
+
+on:
+  schedule:
+    - cron: "17 12 * * *"   # todo dia, 9h17 em Brasília
+  workflow_dispatch:         # botão "Run workflow" para rodar na hora
+
+permissions:
+  contents: write
+
+jobs:
+  atualizar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ler o feed do Substack e atualizar o card
+        run: |
+          python3 - <<'PY'
+          import html, os, re, sys, urllib.request, xml.etree.ElementTree as ET
+
+          FEED = "https://olimpiovolney.substack.com/feed"
+          ARQUIVO = "index.html"
+
+          fonte = os.environ.get("FEED_ARQUIVO")  # só para teste local
+          if fonte:
+              dados = open(fonte, "rb").read()
+          else:
+              req = urllib.request.Request(FEED, headers={"User-Agent": "Mozilla/5.0 (atualizador olimpiovolney.github.io)"})
+              dados = urllib.request.urlopen(req, timeout=30).read()
+
+          item = ET.fromstring(dados).find("channel/item")
+          if item is None:
+              sys.exit("Feed sem posts; nada a fazer.")
+
+          titulo = (item.findtext("title") or "").strip()
+          link = (item.findtext("link") or "").strip()
+          if not titulo or not link.startswith("https://"):
+              sys.exit("Post sem título ou link válido; nada a fazer.")
+
+          def texto(h):
+              h = re.sub(r"(?is)<(figure|figcaption|script|style)[^>]*>.*?</\1>", " ", h or "")
+              return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+
+          # Lead: o subtítulo do post; sem subtítulo, o começo do texto
+          lead = texto(item.findtext("description"))
+          if not lead:
+              corpo = item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or ""
+              partes = [texto(p) for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", corpo)]
+              lead = ""
+              for p in partes:
+                  if p:
+                      lead = (lead + " " + p).strip()
+                  if len(lead) >= 120:
+                      break
+          if len(lead) > 200:
+              lead = lead[:197].rsplit(" ", 1)[0].rstrip(",;:.") + "…"
+
+          e = lambda t: html.escape(t, quote=True)
+          linha = f'\n                  <p class="lead">{e(lead)}</p>' if lead else ""
+          card = f'''<!-- DESTAQUE:INICIO -->
+                <a class="paper" href="{e(link)}" target="_blank" rel="noopener" data-goatcounter-click="destaque-texto-recente">
+                  <p class="kicker" id="sec-novo">TEXTO MAIS RECENTE:</p>
+                  <strong>{e(titulo)}</strong>{linha}
+                  <span class="row"><span class="arrow" aria-hidden="true">ler →</span></span>
+                </a>
+                <!-- DESTAQUE:FIM -->'''
+
+          pagina = open(ARQUIVO, encoding="utf-8").read()
+          nova, n = re.subn(r"<!-- DESTAQUE:INICIO -->.*?<!-- DESTAQUE:FIM -->", lambda m: card, pagina, flags=re.S)
+          if n != 1:
+              sys.exit("Marcadores DESTAQUE não encontrados no index.html.")
+          if nova != pagina:
+              open(ARQUIVO, "w", encoding="utf-8").write(nova)
+              print("Card atualizado:", titulo)
+          else:
+              print("Sem mudanças.")
+          PY
+
+      - name: Salvar se mudou
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          git diff --cached --quiet || (git commit -m "Atualiza texto mais recente" && git push)
